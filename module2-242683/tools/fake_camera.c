@@ -4,8 +4,11 @@
  * Writes simulated frames into the frames FIFO, so the motion worker can be
  * tested before the real camera module exists.
  *
- *   b20_fake_camera moving [cameras] [frames]   a bright square moves
- *   b20_fake_camera static [cameras] [frames]   the picture never changes
+ *   b20_fake_camera moving [cameras] [frames] [delay_ms]   a bright square moves
+ *   b20_fake_camera static [cameras] [frames] [delay_ms]   the picture never changes
+ *
+ * delay_ms is the pause between frames (default 100 = 10 frames per second,
+ * 0 = as fast as possible, to fill the motion worker's queue).
  */
 #include <errno.h>
 #include <signal.h>
@@ -28,12 +31,13 @@ static uint64_t now_ms(void)
 int main(int argc, char *argv[])
 {
     if (argc < 2 || (strcmp(argv[1], "moving") != 0 && strcmp(argv[1], "static") != 0)) {
-        fprintf(stderr, "usage: %s moving|static [cameras] [frames]\n", argv[0]);
+        fprintf(stderr, "usage: %s moving|static [cameras] [frames] [delay_ms]\n", argv[0]);
         return 1;
     }
     int moving  = strcmp(argv[1], "moving") == 0;
     int cameras = argc > 2 ? atoi(argv[2]) : 1;
     int frames  = argc > 3 ? atoi(argv[3]) : 100;
+    int delay   = argc > 4 ? atoi(argv[4]) : 100;
 
     signal(SIGPIPE, SIG_IGN); /* if the reader quits, write() fails with EPIPE */
 
@@ -68,7 +72,7 @@ int main(int argc, char *argv[])
                 return 1;
             }
         }
-        usleep(100000); /* 10 frames per second */
+        usleep(delay * 1000); /* default 100 ms = 10 frames per second */
     }
 
     printf("sent %d frames per camera, closing the FIFO\n", frames);

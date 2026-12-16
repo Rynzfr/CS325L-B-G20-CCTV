@@ -1,0 +1,14 @@
+
+[200~build/~
+build/
+*.o
+*.d
+*.img
+*.sym
+
+*.asm
+fs.img
+xv6.img
+*.pro.user
+moc_*
+ui_*

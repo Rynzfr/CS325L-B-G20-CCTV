@@ -7,7 +7,8 @@
  *
  * It reads frames from the frames FIFO and detects motion by frame
  * differencing: the share of pixels that changed since the previous
- * frame of the same camera.
+ * frame of the same camera. Each motion frame is sent as an event to
+ * the archive worker through the events FIFO.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +30,9 @@ static int has_previous[MAX_CAMERAS];
 static int in_motion[MAX_CAMERAS];
 static uint32_t event_of[MAX_CAMERAS];   /* current event ID per camera */
 static uint32_t next_event_id = 1;
+
+static int events_fd = -1;      /* write end of the events FIFO, -1 = not open */
+static int events_sent = 0;
 
 static uint64_t now_ms(void)
 {
@@ -53,6 +57,33 @@ static int read_full(int fd, void *buf, size_t size)
         done += n;
     }
     return 1;
+}
+
+/* Send one motion event to the archive worker, if it is running. */
+static void send_event(const struct b20_frame *frame, uint32_t event_id, float score)
+{
+    if (events_fd < 0) {
+        /* O_NONBLOCK: fail at once (ENXIO) when no archive is reading, instead of waiting */
+        events_fd = open(B20_EVENTS_FIFO, O_WRONLY | O_NONBLOCK);
+        if (events_fd < 0)
+            return;                         /* archive not running: skip this event */
+        fcntl(events_fd, F_SETFL, 0);       /* normal (blocking) writes from now on */
+    }
+
+    struct b20_event event;
+    event.camera_id = frame->camera_id;
+    event.event_id = event_id;
+    event.frame_id = frame->frame_id;
+    event.score = score;
+    event.timestamp_ms = frame->timestamp_ms;
+    memcpy(event.pixels, frame->pixels, B20_FRAME_PIXELS);
+
+    if (write(events_fd, &event, sizeof event) != sizeof event) {
+        close(events_fd);                   /* archive has gone (EPIPE): try again later */
+        events_fd = -1;
+        return;
+    }
+    events_sent++;
 }
 
 /* Percentage of pixels that changed between two frames. */
@@ -81,6 +112,7 @@ static void analyse(const struct b20_frame *frame)
             uint64_t latency = now_ms() - frame->timestamp_ms;
             dprintf(B20_RESULT_FD, "ALERT %u %u %.1f %llu\n", event_of[cam], cam,
                     score, (unsigned long long)latency);
+            send_event(frame, event_of[cam], score);
         } else {
             in_motion[cam] = 0;               /* still frame ends the event */
         }
@@ -91,9 +123,11 @@ static void analyse(const struct b20_frame *frame)
 
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN); /* a closed events FIFO gives EPIPE, not death */
     dprintf(B20_RESULT_FD, "READY %d\n", getpid());
 
-    if (mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) {
+    if ((mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) ||
+        (mkfifo(B20_EVENTS_FIFO, 0666) < 0 && errno != EEXIST)) {
         dprintf(B20_RESULT_FD, "ERR mkfifo %s\n", strerror(errno));
         return 1;
     }
@@ -110,7 +144,10 @@ int main(void)
         count++;
     }
 
+    /* read_full() returned 0: the camera closed the FIFO (end of file). */
     close(fd);
-    dprintf(B20_RESULT_FD, "STOPPED after %d frames\n", count);
+    if (events_fd >= 0)
+        close(events_fd);
+    dprintf(B20_RESULT_FD, "STOPPED after %d frames, %d events sent\n", count, events_sent);
     return 0;
 }

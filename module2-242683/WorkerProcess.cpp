@@ -1,0 +1,135 @@
+#include "WorkerProcess.h"
+#include "common.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+WorkerProcess::WorkerProcess(QObject *parent)
+    : QObject(parent)
+{
+}
+
+WorkerProcess::~WorkerProcess()
+{
+    stop();
+}
+
+bool WorkerProcess::start(const QString &program)
+{
+    if (pid > 0)
+        return false;
+
+    int resultPipe[2];   // worker -> controller
+    int commandPipe[2];  // controller -> worker
+
+    // O_CLOEXEC: other programs we start later do not inherit these pipes.
+    if (pipe2(resultPipe, O_CLOEXEC) < 0)
+        return false;
+    if (pipe2(commandPipe, O_CLOEXEC) < 0) {
+        close(resultPipe[0]);
+        close(resultPipe[1]);
+        return false;
+    }
+
+    QByteArray path = program.toLocal8Bit(); // prepared before fork
+
+    pid = fork();
+    if (pid < 0) {
+        close(resultPipe[0]);
+        close(resultPipe[1]);
+        close(commandPipe[0]);
+        close(commandPipe[1]);
+        pid = -1;
+        return false;
+    }
+
+    if (pid == 0) {
+        // Child: connect the pipes, then replace this process with the worker.
+        dup2(commandPipe[0], STDIN_FILENO);           // commands arrive on stdin
+        if (resultPipe[1] == B20_RESULT_FD)
+            fcntl(B20_RESULT_FD, F_SETFD, 0);         // keep fd 3 open across exec
+        else
+            dup2(resultPipe[1], B20_RESULT_FD);       // results leave on fd 3
+        execl(path.constData(), path.constData(), (char *)NULL);
+        _exit(127);                                   // reached only if exec failed
+    }
+
+    // Parent: close the pipe ends that belong to the worker.
+    close(commandPipe[0]);
+    close(resultPipe[1]);
+    resultFd = resultPipe[0];
+    commandFd = commandPipe[1];
+
+    // Qt calls readResults() whenever the worker has written something.
+    notifier = new QSocketNotifier(resultFd, QSocketNotifier::Read, this);
+    connect(notifier, &QSocketNotifier::activated, this, &WorkerProcess::readResults);
+    return true;
+}
+
+void WorkerProcess::readResults()
+{
+    char buf[512];
+    ssize_t n = read(resultFd, buf, sizeof buf);
+
+    if (n > 0) {
+        pending.append(buf, n);
+        int newline;
+        while ((newline = pending.indexOf('\n')) >= 0) {
+            emit lineReceived(QString::fromLocal8Bit(pending.left(newline)));
+            pending.remove(0, newline + 1);
+        }
+        return;
+    }
+    if (n < 0 && errno == EINTR)
+        return;
+
+    // read() returned 0 (end of file): the worker has exited. Reap it.
+    int status = 0;
+    waitpid(pid, &status, 0);
+    emit workerExited(finish(status));
+}
+
+QString WorkerProcess::stop()
+{
+    if (pid <= 0)
+        return QString();
+
+    kill(pid, SIGINT);                          // ask the worker to shut down
+    int status = 0;
+    for (int i = 0; i < 20; i++) {              // wait up to 2 seconds
+        if (waitpid(pid, &status, WNOHANG) == pid)
+            return finish(status);
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);                         // still running: force it
+    waitpid(pid, &status, 0);
+    return finish(status);
+}
+
+// Close our pipe ends and describe how the reaped worker ended.
+QString WorkerProcess::finish(int status)
+{
+    if (notifier) {
+        notifier->setEnabled(false);
+        notifier->deleteLater();
+        notifier = nullptr;
+    }
+    close(resultFd);
+    close(commandFd);
+    resultFd = -1;
+    commandFd = -1;
+    pid = -1;
+    pending.clear();
+
+    if (WIFEXITED(status))
+        return QString("exited with code %1").arg(WEXITSTATUS(status));
+    if (WIFSIGNALED(status))
+        return QString("killed by signal %1 (%2)")
+            .arg(WTERMSIG(status))
+            .arg(strsignal(WTERMSIG(status)));
+    return QString("ended");
+}

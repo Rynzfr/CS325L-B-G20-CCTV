@@ -2,6 +2,9 @@
 #define MOTIONTAB_H
 
 #include <QDoubleSpinBox>
+#include <QLabel>
+#include <QSet>
+#include <QTableWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QWidget>
@@ -20,6 +23,8 @@ public:
 private:
     void log(const QString &text);
     void sendThreshold();
+    void addAlert(const QString &line);
+    void updateSummary();
 
     WorkerProcess *controller;         // motion worker
     WorkerProcess *archiveController;  // archive worker
@@ -31,6 +36,13 @@ private:
     QDoubleSpinBox *thresholdBox;
     QPushButton *applyButton;
     QPlainTextEdit *logView;
+    QTableWidget *alertsTable;   // one row per ALERT line, newest first
+    QLabel *summaryLabel;        // counts and latency
+
+    int alertCount = 0;
+    QSet<int> eventIds;          // distinct events of the current motion run
+    qint64 lastLatency = 0;
+    qint64 totalLatency = 0;
 };
 
 #endif // MOTIONTAB_H

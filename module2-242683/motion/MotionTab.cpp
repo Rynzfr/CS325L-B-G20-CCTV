@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QTime>
 #include <QVBoxLayout>
@@ -28,6 +29,16 @@ MotionTab::MotionTab(QWidget *parent)
     logView = new QPlainTextEdit;
     logView->setReadOnly(true);
 
+    alertsTable = new QTableWidget(0, 5);
+    alertsTable->setHorizontalHeaderLabels(
+        {"Time", "Event", "Camera", "Score (%)", "Latency (ms)"});
+    alertsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    alertsTable->verticalHeader()->setVisible(false);
+    alertsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+
+    summaryLabel = new QLabel;
+    updateSummary();
+
     QHBoxLayout *buttons = new QHBoxLayout;
     buttons->addWidget(startButton);
     buttons->addWidget(stopButton);
@@ -47,13 +58,19 @@ MotionTab::MotionTab(QWidget *parent)
     QVBoxLayout *layout = new QVBoxLayout(this);
     layout->addLayout(buttons);
     layout->addLayout(archiveButtons);
-    layout->addWidget(logView);
+    layout->addWidget(summaryLabel);
+    layout->addWidget(new QLabel("Motion alerts (newest first):"));
+    layout->addWidget(alertsTable, 3);
+    layout->addWidget(new QLabel("Worker messages:"));
+    layout->addWidget(logView, 1);
 
     connect(startButton, &QPushButton::clicked, this, [this]() {
         // The worker program is built next to the dashboard, in build/bin/
         QString program = QCoreApplication::applicationDirPath() + "/b20_motion_worker";
-        if (controller->start(program))
+        if (controller->start(program)) {
+            eventIds.clear();   // event IDs start again at 1 in a new worker
             log(QString("Started motion worker, PID %1").arg(controller->workerPid()));
+        }
         else
             log("Motion worker is already running or could not start");
     });
@@ -93,6 +110,10 @@ MotionTab::MotionTab(QWidget *parent)
     });
 
     connect(controller, &WorkerProcess::lineReceived, this, [this](const QString &line) {
+        if (line.startsWith("ALERT ")) {
+            addAlert(line);
+            return;
+        }
         log("Worker: " + line);
         if (line.startsWith("READY"))
             sendThreshold();  // the worker starts at 2 %: give it the chosen value
@@ -116,6 +137,38 @@ void MotionTab::sendThreshold()
     QString line = QString("THRESHOLD %1").arg(thresholdBox->value());
     if (controller->sendCommand(line, B20_SIG_THRESHOLD))
         log("Sent " + line + " and SIGUSR1");
+}
+
+// "ALERT <event> <camera> <score> <latency_ms>" -> a new row at the top.
+void MotionTab::addAlert(const QString &line)
+{
+    QStringList parts = line.split(' ');
+    if (parts.size() != 5)
+        return;
+
+    alertsTable->insertRow(0);
+    alertsTable->setItem(0, 0, new QTableWidgetItem(QTime::currentTime().toString("hh:mm:ss")));
+    for (int i = 1; i <= 4; i++)
+        alertsTable->setItem(0, i, new QTableWidgetItem(parts[i]));
+    if (alertsTable->rowCount() > 500)            // keep the table small
+        alertsTable->removeRow(alertsTable->rowCount() - 1);
+
+    alertCount++;
+    eventIds.insert(parts[1].toInt());
+    lastLatency = parts[4].toLongLong();
+    totalLatency += lastLatency;
+    updateSummary();
+}
+
+void MotionTab::updateSummary()
+{
+    double average = alertCount > 0 ? double(totalLatency) / alertCount : 0.0;
+    summaryLabel->setText(QString("Alerts: %1     Events: %2     Last latency: %3 ms     "
+                                  "Average latency: %4 ms")
+                              .arg(alertCount)
+                              .arg(eventIds.size())
+                              .arg(lastLatency)
+                              .arg(average, 0, 'f', 1));
 }
 
 void MotionTab::log(const QString &text)

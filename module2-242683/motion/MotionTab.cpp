@@ -24,6 +24,7 @@ MotionTab::MotionTab(QWidget *parent)
     applyButton = new QPushButton("Apply threshold");
     archiveStartButton = new QPushButton("Start archive worker");
     archiveStopButton = new QPushButton("Stop archive worker");
+    flushButton = new QPushButton("Flush clips (SIGUSR2)");
     logView = new QPlainTextEdit;
     logView->setReadOnly(true);
 
@@ -39,6 +40,8 @@ MotionTab::MotionTab(QWidget *parent)
     QHBoxLayout *archiveButtons = new QHBoxLayout;
     archiveButtons->addWidget(archiveStartButton);
     archiveButtons->addWidget(archiveStopButton);
+    archiveButtons->addSpacing(30);
+    archiveButtons->addWidget(flushButton);
     archiveButtons->addStretch();
 
     QVBoxLayout *layout = new QVBoxLayout(this);
@@ -74,6 +77,11 @@ MotionTab::MotionTab(QWidget *parent)
     connect(archiveStopButton, &QPushButton::clicked, this, [this]() {
         if (archiveController->isRunning())
             log("Archive worker stopped and reaped: " + archiveController->stop());
+    });
+
+    connect(flushButton, &QPushButton::clicked, this, [this]() {
+        if (archiveController->sendSignal(B20_SIG_FLUSH))
+            log("Sent SIGUSR2 to the archive worker (flush)");
     });
 
     connect(archiveController, &WorkerProcess::lineReceived, this, [this](const QString &line) {

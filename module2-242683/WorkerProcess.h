@@ -18,6 +18,7 @@ public:
     bool start(const QString &program);
     QString stop();
     bool sendCommand(const QString &line, int sig);
+    bool sendSignal(int sig);
     bool isRunning() const { return pid > 0; }
     pid_t workerPid() const { return pid; }
 

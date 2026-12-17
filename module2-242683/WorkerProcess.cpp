@@ -107,6 +107,14 @@ bool WorkerProcess::sendCommand(const QString &line, int sig)
     return true;
 }
 
+// Send only a signal to the worker (no command line).
+bool WorkerProcess::sendSignal(int sig)
+{
+    if (pid <= 0)
+        return false;
+    return kill(pid, sig) == 0;
+}
+
 QString WorkerProcess::stop()
 {
     if (pid <= 0)

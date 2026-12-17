@@ -27,6 +27,7 @@ private:
     QPushButton *stopButton;
     QPushButton *archiveStartButton;
     QPushButton *archiveStopButton;
+    QPushButton *flushButton;
     QDoubleSpinBox *thresholdBox;
     QPushButton *applyButton;
     QPlainTextEdit *logView;

@@ -28,6 +28,9 @@
  * Signals (the handlers only set flags; only the reader thread gets them):
  *   SIGINT   shut down cleanly
  *   SIGUSR2  flush: save all open clips now
+ *   SIGURG   emergency broadcast to the worker group (killpg): a line
+ *            "MODE EMERGENCY" or "MODE NORMAL" is waiting on stdin.
+ *            Clips recorded in emergency mode get emergency = 1.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -46,6 +49,7 @@
 #define QUEUE_SIZE      16
 #define MAX_INDEX_LINES 1000
 #define SAVE_ALL_CLIPS  0xFFFFFFFEu  /* camera_id of the marker "save all clips" */
+#define READ_COMMANDS   0xFFFFFFFDu  /* camera_id of the marker "read stdin" */
 #define END_OF_INPUT    0xFFFFFFFFu  /* camera_id of the marker "stop" */
 
 /* One open clip per camera. Only the storage dispatcher uses these. */
@@ -56,6 +60,7 @@ struct clip {
     uint32_t camera_id;
     uint64_t start_ms;
     int frames;
+    int emergency;       /* 1 if any frame was recorded in emergency mode */
     FILE *file;
     char name[64];
 };
@@ -65,6 +70,7 @@ static int status_fd = -1;           /* write end of the status FIFO, -1 = not o
 static int clips_saved = 0;
 static uint64_t used_bytes = 0;      /* size of the clips folder */
 static uint64_t quota = B20_DEFAULT_QUOTA_BYTES;
+static int emergency_mode = 0;       /* only the dispatcher uses this */
 
 /* ---- Bounded write queue shared by the two threads ---- */
 static struct b20_event queue[QUEUE_SIZE];
@@ -76,6 +82,7 @@ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 /* ---- Signal flags (atomic: set in a handler, read by other threads) ---- */
 static atomic_int stop_requested = 0;
 static atomic_int flush_requested = 0;
+static atomic_int commands_waiting = 0;
 
 static void on_sigint(int sig)
 {
@@ -89,12 +96,19 @@ static void on_sigusr2(int sig)
     atomic_store(&flush_requested, 1);
 }
 
+static void on_sigurg(int sig)
+{
+    (void)sig;
+    atomic_store(&commands_waiting, 1);
+}
+
 /* The signals that are routed to the reader thread. */
 static void worker_signals(sigset_t *set)
 {
     sigemptyset(set);
     sigaddset(set, SIGINT);
     sigaddset(set, B20_SIG_FLUSH);
+    sigaddset(set, B20_SIG_EMERGENCY);
 }
 
 /* sem_wait() that tries again when a signal interrupts it (EINTR). */
@@ -137,13 +151,31 @@ static void push_marker(uint32_t marker)
     queue_push(&event);
 }
 
-/* Reader side of SIGUSR2: ask the dispatcher to save all open clips. */
-static void check_flush(void)
+/* Reader side of the signals: pass SIGUSR2 and SIGURG on as markers. */
+static void check_signals(void)
 {
     if (atomic_exchange(&flush_requested, 0)) {
         dprintf(B20_RESULT_FD, "FLUSH requested\n");
         push_marker(SAVE_ALL_CLIPS);
     }
+    if (atomic_exchange(&commands_waiting, 0))
+        push_marker(READ_COMMANDS);
+}
+
+/* Read every command line waiting on stdin (stdin is non-blocking). */
+static void read_commands(void)
+{
+    char line[B20_LINE_MAX];
+    while (fgets(line, sizeof line, stdin) != NULL) {
+        if (strncmp(line, "MODE EMERGENCY", 14) == 0) {
+            emergency_mode = 1;
+            dprintf(B20_RESULT_FD, "ACK EMERGENCY clips are kept\n");
+        } else if (strncmp(line, "MODE NORMAL", 11) == 0) {
+            emergency_mode = 0;
+            dprintf(B20_RESULT_FD, "ACK NORMAL\n");
+        }
+    }
+    clearerr(stdin); /* no more lines for now */
 }
 
 /* Read exactly 'size' bytes. Returns 1 on success, 0 on end of file or stop. */
@@ -156,7 +188,7 @@ static int read_full(int fd, void *buf, size_t size)
             return 0;
         if (n < 0) {
             if (errno == EINTR && !stop_requested) {
-                check_flush();            /* SIGUSR2 arrived: flush, keep reading */
+                check_signals();            /* SIGUSR2 arrived: flush, keep reading */
                 continue;
             }
             return 0;
@@ -260,6 +292,7 @@ static void open_clip(struct clip *c, const struct b20_event *event)
     c->camera_id = event->camera_id;
     c->start_ms = event->timestamp_ms;
     c->frames = 0;
+    c->emergency = 0;
     snprintf(c->name, sizeof c->name, "clip_%llu_cam%u.raw",
              (unsigned long long)c->start_ms, c->camera_id);
 
@@ -287,7 +320,7 @@ static void close_clip(struct clip *c)
         FILE *index = fopen(B20_CLIP_INDEX, "a");
         if (index == NULL || fprintf(index, "%u %u %llu %d %d %s\n", c->event_id,
                                      c->camera_id, (unsigned long long)c->start_ms,
-                                     c->frames, 0, c->name) < 0)
+                                     c->frames, c->emergency, c->name) < 0)
             c->failed = 1;
         if (index != NULL && fclose(index) != 0)
             c->failed = 1;
@@ -326,6 +359,8 @@ static void store_event(const struct b20_event *event)
         close_clip(c);                    /* this camera started a new event */
     if (!c->open)
         open_clip(c, event);
+    if (emergency_mode)
+        c->emergency = 1;                 /* extra feature: keep this clip */
     if (c->failed)
         return;
 
@@ -358,7 +393,7 @@ static void *reader_thread(void *arg)
         int fd = open(B20_EVENTS_FIFO, O_RDONLY); /* blocks until motion opens */
         if (fd < 0) {
             if (errno == EINTR) {
-                check_flush();
+                check_signals();
                 continue;                 /* the loop checks stop_requested */
             }
             dprintf(B20_RESULT_FD, "ERR open %s\n", strerror(errno));
@@ -366,8 +401,10 @@ static void *reader_thread(void *arg)
         }
 
         struct b20_event event;
-        while (!stop_requested && read_full(fd, &event, sizeof event))
+        while (!stop_requested && read_full(fd, &event, sizeof event)) {
             queue_push(&event);
+            check_signals();
+        }
 
         close(fd);                        /* motion worker closed the FIFO */
         push_marker(SAVE_ALL_CLIPS);
@@ -392,6 +429,10 @@ static void *dispatcher_thread(void *arg)
             close_all_clips();
             continue;
         }
+        if (event.camera_id == READ_COMMANDS) {
+            read_commands();
+            continue;
+        }
         store_event(&event);
     }
     return NULL;
@@ -408,7 +449,11 @@ int main(void)
     sigaction(SIGINT, &sa, NULL);
     sa.sa_handler = on_sigusr2;
     sigaction(B20_SIG_FLUSH, &sa, NULL);
+    sa.sa_handler = on_sigurg;
+    sigaction(B20_SIG_EMERGENCY, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);        /* a closed status FIFO gives EPIPE, not death */
+
+    fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK); /* read_commands() never waits */
 
     const char *q = getenv("B20_QUOTA_BYTES");
     if (q != NULL)

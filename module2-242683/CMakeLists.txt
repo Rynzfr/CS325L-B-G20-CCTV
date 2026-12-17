@@ -4,7 +4,7 @@ target_link_libraries(b20_motion_worker PRIVATE b20_common Threads::Threads)
 
 # Archive worker: stores motion events as clips (archive back end)
 add_executable(b20_archive_worker archive_backend/archive_worker.c)
-target_link_libraries(b20_archive_worker PRIVATE b20_common)
+target_link_libraries(b20_archive_worker PRIVATE b20_common Threads::Threads)
 
 # Qt part of module 2, linked into the dashboard
 add_library(module2_lib STATIC

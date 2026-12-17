@@ -167,6 +167,8 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->budget = 0;
+  p->ticks_used = 0;
   p->state = UNUSED;
 }
 

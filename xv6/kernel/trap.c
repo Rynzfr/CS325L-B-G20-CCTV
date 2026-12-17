@@ -78,6 +78,16 @@ usertrap(void)
     setkilled(p);
   }
 
+  // setmotionbudget: count this process's timer ticks and enforce its budget.
+  if (which_dev == 2) {
+    p->ticks_used++;
+    if (p->budget > 0 && p->ticks_used > p->budget) {
+      printk("pid %d (%s): CPU budget of %d ticks used up, killed\n",
+             p->pid, p->name, p->budget);
+      setkilled(p);
+    }
+  }
+
   if (killed(p))
     kexit(-1);
 

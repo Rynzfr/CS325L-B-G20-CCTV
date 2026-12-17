@@ -110,3 +110,20 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// setmotionbudget(ticks), Member 2: from now on the calling process may use
+// at most 'ticks' timer ticks of CPU time; usertrap() kills it after that.
+// 0 removes the limit. Returns 0, or -1 for a negative value.
+uint64
+sys_setmotionbudget(void)
+{
+  int n;
+
+  argint(0, &n);
+  if (n < 0)
+    return -1;
+  struct proc *p = myproc();
+  p->budget = n;
+  p->ticks_used = 0;
+  return 0;
+}

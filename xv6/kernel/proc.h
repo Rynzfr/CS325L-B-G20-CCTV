@@ -101,4 +101,8 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // setmotionbudget (syscall 24, Member 2): private to the process.
+  int budget;                  // CPU tick budget, 0 = no limit
+  int ticks_used;              // timer ticks counted since the budget was set
 };

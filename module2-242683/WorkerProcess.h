@@ -1,5 +1,6 @@
 #ifndef WORKERPROCESS_H
 #define WORKERPROCESS_H
+
 #include <QObject>
 #include <QSocketNotifier>
 #include <sys/types.h>
@@ -16,6 +17,7 @@ public:
 
     bool start(const QString &program);
     QString stop();
+    bool sendCommand(const QString &line, int sig);
     bool isRunning() const { return pid > 0; }
     pid_t workerPid() const { return pid; }
 
@@ -35,4 +37,5 @@ private:
     QSocketNotifier *notifier = nullptr;
     QByteArray pending;  // part of a line not yet ended by '\n'
 };
+
 #endif // WORKERPROCESS_H

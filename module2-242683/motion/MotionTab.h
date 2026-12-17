@@ -1,6 +1,7 @@
 #ifndef MOTIONTAB_H
 #define MOTIONTAB_H
 
+#include <QDoubleSpinBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QWidget>
@@ -17,10 +18,13 @@ public:
 
 private:
     void log(const QString &text);
+    void sendThreshold();
 
     WorkerProcess *controller;
     QPushButton *startButton;
     QPushButton *stopButton;
+    QDoubleSpinBox *thresholdBox;
+    QPushButton *applyButton;
     QPlainTextEdit *logView;
 };
 

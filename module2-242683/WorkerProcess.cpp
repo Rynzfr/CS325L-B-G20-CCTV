@@ -93,6 +93,20 @@ void WorkerProcess::readResults()
     emit workerExited(finish(status));
 }
 
+// Write one command line on the worker's stdin, then send a signal
+// so the worker knows a command is waiting.
+bool WorkerProcess::sendCommand(const QString &line, int sig)
+{
+    if (pid <= 0)
+        return false;
+    QByteArray data = (line + "\n").toLocal8Bit();
+    if (write(commandFd, data.constData(), data.size()) != data.size())
+        return false;
+    if (sig != 0)
+        kill(pid, sig);
+    return true;
+}
+
 QString WorkerProcess::stop()
 {
     if (pid <= 0)

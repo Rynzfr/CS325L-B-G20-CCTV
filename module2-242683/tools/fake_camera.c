@@ -6,6 +6,9 @@
  *
  *   b20_fake_camera moving [cameras] [frames] [delay_ms]   a bright square moves
  *   b20_fake_camera static [cameras] [frames] [delay_ms]   the picture never changes
+ *   b20_fake_camera bursts [cameras] [frames] [delay_ms]   3 moving frames, then 2
+ *                                                         still ones: a new motion
+ *                                                         event every 5 frames
  *
  * delay_ms is the pause between frames (default 100 = 10 frames per second,
  * 0 = as fast as possible, to fill the motion worker's queue).
@@ -30,11 +33,13 @@ static uint64_t now_ms(void)
 
 int main(int argc, char *argv[])
 {
-    if (argc < 2 || (strcmp(argv[1], "moving") != 0 && strcmp(argv[1], "static") != 0)) {
-        fprintf(stderr, "usage: %s moving|static [cameras] [frames] [delay_ms]\n", argv[0]);
+    if (argc < 2 || (strcmp(argv[1], "moving") != 0 && strcmp(argv[1], "static") != 0 &&
+                     strcmp(argv[1], "bursts") != 0)) {
+        fprintf(stderr, "usage: %s moving|static|bursts [cameras] [frames] [delay_ms]\n", argv[0]);
         return 1;
     }
     int moving  = strcmp(argv[1], "moving") == 0;
+    int bursts  = strcmp(argv[1], "bursts") == 0;
     int cameras = argc > 2 ? atoi(argv[2]) : 1;
     int frames  = argc > 3 ? atoi(argv[3]) : 100;
     int delay   = argc > 4 ? atoi(argv[4]) : 100;
@@ -53,14 +58,17 @@ int main(int argc, char *argv[])
     }
 
     struct b20_frame frame;
+    int step = 0;  /* how far the square has moved */
     for (int n = 0; n < frames; n++) {
+        if (moving || (bursts && n % 5 < 3))
+            step++;
         for (int cam = 0; cam < cameras; cam++) {
             frame.camera_id = cam;
             frame.frame_id = n;
             memset(frame.pixels, 50, sizeof frame.pixels);  /* grey background */
-            if (moving) {
-                /* a white 8x8 square moves 8 pixels to the right per frame */
-                int x0 = (n * 8) % (B20_FRAME_W - 8);
+            if (moving || bursts) {
+                /* a white 8x8 square, 8 pixels further right at each step */
+                int x0 = (step * 8) % (B20_FRAME_W - 8);
                 for (int y = 20; y < 28; y++)
                     for (int x = x0; x < x0 + 8; x++)
                         frame.pixels[y * B20_FRAME_W + x] = 255;

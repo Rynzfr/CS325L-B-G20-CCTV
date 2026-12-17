@@ -12,6 +12,7 @@ MotionTab::MotionTab(QWidget *parent)
     : QWidget(parent)
 {
     controller = new WorkerProcess(this);
+    archiveController = new WorkerProcess(this);
 
     startButton = new QPushButton("Start motion worker");
     stopButton = new QPushButton("Stop motion worker");
@@ -21,6 +22,8 @@ MotionTab::MotionTab(QWidget *parent)
     thresholdBox->setValue(2.0);
     thresholdBox->setSuffix(" %");
     applyButton = new QPushButton("Apply threshold");
+    archiveStartButton = new QPushButton("Start archive worker");
+    archiveStopButton = new QPushButton("Stop archive worker");
     logView = new QPlainTextEdit;
     logView->setReadOnly(true);
 
@@ -33,8 +36,14 @@ MotionTab::MotionTab(QWidget *parent)
     buttons->addWidget(applyButton);
     buttons->addStretch();
 
+    QHBoxLayout *archiveButtons = new QHBoxLayout;
+    archiveButtons->addWidget(archiveStartButton);
+    archiveButtons->addWidget(archiveStopButton);
+    archiveButtons->addStretch();
+
     QVBoxLayout *layout = new QVBoxLayout(this);
     layout->addLayout(buttons);
+    layout->addLayout(archiveButtons);
     layout->addWidget(logView);
 
     connect(startButton, &QPushButton::clicked, this, [this]() {
@@ -53,6 +62,28 @@ MotionTab::MotionTab(QWidget *parent)
 
     connect(applyButton, &QPushButton::clicked, this, &MotionTab::sendThreshold);
 
+    // ---- Archive worker ----
+    connect(archiveStartButton, &QPushButton::clicked, this, [this]() {
+        QString program = QCoreApplication::applicationDirPath() + "/b20_archive_worker";
+        if (archiveController->start(program))
+            log(QString("Started archive worker, PID %1").arg(archiveController->workerPid()));
+        else
+            log("Archive worker is already running or could not start");
+    });
+
+    connect(archiveStopButton, &QPushButton::clicked, this, [this]() {
+        if (archiveController->isRunning())
+            log("Archive worker stopped and reaped: " + archiveController->stop());
+    });
+
+    connect(archiveController, &WorkerProcess::lineReceived, this, [this](const QString &line) {
+        log("Archive: " + line);
+    });
+
+    connect(archiveController, &WorkerProcess::workerExited, this, [this](const QString &reason) {
+        log("Archive worker exited and was reaped: " + reason);
+    });
+
     connect(controller, &WorkerProcess::lineReceived, this, [this](const QString &line) {
         log("Worker: " + line);
         if (line.startsWith("READY"))
@@ -66,7 +97,9 @@ MotionTab::MotionTab(QWidget *parent)
 
 MotionTab::~MotionTab()
 {
-    controller->stop(); // never leave a running or zombie worker behind
+    // never leave a running or zombie worker behind
+    controller->stop();
+    archiveController->stop();
 }
 
 // Send "THRESHOLD <value>" on the command pipe, then SIGUSR1.

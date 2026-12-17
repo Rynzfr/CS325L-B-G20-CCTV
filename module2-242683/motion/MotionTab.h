@@ -7,7 +7,8 @@
 #include <QWidget>
 #include "WorkerProcess.h"
 
-// Motion tab (Member 2): controls the motion worker and shows its output.
+// Motion tab (Member 2): controls the motion worker and the archive
+// worker, and shows their output.
 class MotionTab : public QWidget
 {
     Q_OBJECT
@@ -20,9 +21,12 @@ private:
     void log(const QString &text);
     void sendThreshold();
 
-    WorkerProcess *controller;
+    WorkerProcess *controller;         // motion worker
+    WorkerProcess *archiveController;  // archive worker
     QPushButton *startButton;
     QPushButton *stopButton;
+    QPushButton *archiveStartButton;
+    QPushButton *archiveStopButton;
     QDoubleSpinBox *thresholdBox;
     QPushButton *applyButton;
     QPlainTextEdit *logView;

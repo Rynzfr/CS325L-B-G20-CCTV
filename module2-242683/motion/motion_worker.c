@@ -15,11 +15,18 @@
  *   dispatcher thread takes frames from the queue and analyses them
  * The queue is bounded: semaphore 'slots' counts free places, semaphore
  * 'items' counts waiting frames, and a mutex protects head/tail/count.
+ *
+ * Signals (the handlers only set flags):
+ *   SIGUSR1  command lines are waiting on stdin, e.g. "THRESHOLD 3.5"
+ *   SIGINT   shut down cleanly
+ * Only the reader thread receives these signals, so its blocking
+ * open()/read() returns EINTR and it can check the stop flag at once.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +61,30 @@ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static int frames_read = 0;      /* only the reader thread changes this */
 static int frames_analysed = 0;  /* only the dispatcher thread changes this */
 
+/* ---- Signal flags (atomic: set in a handler, read by other threads) ---- */
+static atomic_int stop_requested = 0;
+static atomic_int commands_waiting = 0;
+
+static void on_sigint(int sig)
+{
+    (void)sig;
+    atomic_store(&stop_requested, 1);
+}
+
+static void on_sigusr1(int sig)
+{
+    (void)sig;
+    atomic_store(&commands_waiting, 1);
+}
+
+/* The signals that are routed to the reader thread. */
+static void worker_signals(sigset_t *set)
+{
+    sigemptyset(set);
+    sigaddset(set, SIGINT);
+    sigaddset(set, B20_SIG_THRESHOLD);
+}
+
 static uint64_t now_ms(void)
 {
     struct timespec ts;
@@ -70,19 +101,26 @@ static int read_full(int fd, void *buf, size_t size)
         if (n == 0)
             return 0;
         if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return 0;
+            if (errno == EINTR && !stop_requested)
+                continue;               /* e.g. SIGUSR1 arrived: keep reading */
+            return 0;                   /* error, or SIGINT: stop reading */
         }
         done += n;
     }
     return 1;
 }
 
+/* sem_wait() that tries again when a signal interrupts it (EINTR). */
+static void wait_sem(sem_t *sem)
+{
+    while (sem_wait(sem) != 0 && errno == EINTR)
+        ;
+}
+
 /* Producer side: wait for a free place, then add the frame. */
 static void queue_push(const struct b20_frame *frame)
 {
-    sem_wait(&slots);
+    wait_sem(&slots);
     pthread_mutex_lock(&queue_lock);
     queue[tail] = *frame;
     tail = (tail + 1) % QUEUE_SIZE;
@@ -96,7 +134,7 @@ static void queue_push(const struct b20_frame *frame)
 /* Consumer side: wait for a frame, then take it out. */
 static void queue_pop(struct b20_frame *frame)
 {
-    sem_wait(&items);
+    wait_sem(&items);
     pthread_mutex_lock(&queue_lock);
     *frame = queue[head];
     head = (head + 1) % QUEUE_SIZE;
@@ -130,6 +168,20 @@ static void send_event(const struct b20_frame *frame, uint32_t event_id, float s
         return;
     }
     events_sent++;
+}
+
+/* Read every command line waiting on stdin (stdin is non-blocking). */
+static void read_commands(void)
+{
+    char line[B20_LINE_MAX];
+    float value;
+    while (fgets(line, sizeof line, stdin) != NULL) {
+        if (sscanf(line, "THRESHOLD %f", &value) == 1) {
+            threshold = value;
+            dprintf(B20_RESULT_FD, "THRESHOLD now %.1f\n", threshold);
+        }
+    }
+    clearerr(stdin); /* no more lines for now */
 }
 
 /* Percentage of pixels that changed between two frames. */
@@ -171,12 +223,21 @@ static void analyse(const struct b20_frame *frame)
 static void *reader_thread(void *arg)
 {
     (void)arg;
-    int fd = open(B20_FRAMES_FIFO, O_RDONLY); /* blocks until a camera opens */
+    sigset_t set;
+    worker_signals(&set);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL); /* this thread receives the signals */
+
+    int fd;
+    do {
+        fd = open(B20_FRAMES_FIFO, O_RDONLY); /* blocks until a camera opens */
+    } while (fd < 0 && errno == EINTR && !stop_requested);
+
     if (fd < 0) {
-        dprintf(B20_RESULT_FD, "ERR open %s\n", strerror(errno));
+        if (!stop_requested)
+            dprintf(B20_RESULT_FD, "ERR open %s\n", strerror(errno));
     } else {
         struct b20_frame frame;
-        while (read_full(fd, &frame, sizeof frame)) {
+        while (!stop_requested && read_full(fd, &frame, sizeof frame)) {
             queue_push(&frame);
             frames_read++;
         }
@@ -197,6 +258,8 @@ static void *dispatcher_thread(void *arg)
     struct b20_frame frame;
     for (;;) {
         queue_pop(&frame);
+        if (atomic_exchange(&commands_waiting, 0))  /* SIGUSR1 arrived */
+            read_commands();
         if (frame.camera_id == END_OF_INPUT)
             break;
         analyse(&frame);
@@ -207,7 +270,18 @@ static void *dispatcher_thread(void *arg)
 
 int main(void)
 {
-    signal(SIGPIPE, SIG_IGN); /* a closed events FIFO gives EPIPE, not death */
+    /* Install the handlers before telling the controller we are ready. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;                 /* no SA_RESTART: blocking calls return EINTR */
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_sigusr1;
+    sigaction(B20_SIG_THRESHOLD, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);        /* a closed events FIFO gives EPIPE, not death */
+
+    fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK); /* read_commands() never waits */
     dprintf(B20_RESULT_FD, "READY %d\n", getpid());
 
     if ((mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) ||
@@ -218,6 +292,12 @@ int main(void)
 
     sem_init(&slots, 0, QUEUE_SIZE);  /* all places free at the start */
     sem_init(&items, 0, 0);           /* no frames waiting at the start */
+
+    /* Block the signals here; new threads inherit this, and only the
+       reader thread unblocks them again. */
+    sigset_t set;
+    worker_signals(&set);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
 
     /* The reader thread gets a 1 MiB stack, set through thread attributes. */
     pthread_attr_t attr;
@@ -239,7 +319,8 @@ int main(void)
         close(events_fd);
     sem_destroy(&slots);
     sem_destroy(&items);
-    dprintf(B20_RESULT_FD, "STOPPED read %d frames, analysed %d, %d events sent, max queue depth %d/%d\n",
-            frames_read, frames_analysed, events_sent, max_depth, QUEUE_SIZE);
+    dprintf(B20_RESULT_FD, "STOPPED%s read %d frames, analysed %d, %d events sent, max queue depth %d/%d\n",
+            stop_requested ? " by SIGINT," : "", frames_read, frames_analysed,
+            events_sent, max_depth, QUEUE_SIZE);
     return 0;
 }

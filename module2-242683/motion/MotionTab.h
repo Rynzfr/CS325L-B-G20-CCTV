@@ -20,6 +20,13 @@ public:
     explicit MotionTab(QWidget *parent = nullptr);
     ~MotionTab();
 
+    // Extra feature: send "MODE EMERGENCY" or "MODE NORMAL" to the running
+    // workers of this tab. Returns how many workers got the command.
+    int setEmergency(bool on);
+
+signals:
+    void acknowledged(const QString &worker, const QString &line);
+
 private:
     void log(const QString &text);
     void sendThreshold();

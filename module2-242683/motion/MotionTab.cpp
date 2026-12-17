@@ -103,6 +103,8 @@ MotionTab::MotionTab(QWidget *parent)
 
     connect(archiveController, &WorkerProcess::lineReceived, this, [this](const QString &line) {
         log("Archive: " + line);
+        if (line.startsWith("ACK"))
+            emit acknowledged("archive worker", line);
     });
 
     connect(archiveController, &WorkerProcess::workerExited, this, [this](const QString &reason) {
@@ -117,6 +119,8 @@ MotionTab::MotionTab(QWidget *parent)
         log("Worker: " + line);
         if (line.startsWith("READY"))
             sendThreshold();  // the worker starts at 2 %: give it the chosen value
+        if (line.startsWith("ACK"))
+            emit acknowledged("motion worker", line);
     });
 
     connect(controller, &WorkerProcess::workerExited, this, [this](const QString &reason) {
@@ -129,6 +133,17 @@ MotionTab::~MotionTab()
     // never leave a running or zombie worker behind
     controller->stop();
     archiveController->stop();
+}
+
+int MotionTab::setEmergency(bool on)
+{
+    QString line = on ? "MODE EMERGENCY" : "MODE NORMAL";
+    int sent = 0;
+    if (controller->sendCommand(line, 0))         // 0: no signal, killpg follows
+        sent++;
+    if (archiveController->sendCommand(line, 0))
+        sent++;
+    return sent;
 }
 
 // Send "THRESHOLD <value>" on the command pipe, then SIGUSR1.

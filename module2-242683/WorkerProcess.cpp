@@ -1,5 +1,6 @@
 #include "WorkerProcess.h"
 #include "common.h"
+#include "WorkerGroup.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,12 @@ bool WorkerProcess::start(const QString &program)
 
     QByteArray path = program.toLocal8Bit(); // prepared before fork
 
+    // Extra feature: join the dedicated worker group, or create it if there
+    // is none yet (kill(-group, 0) checks that the group still exists).
+    pid_t group = workerGroup;
+    if (group > 0 && kill(-group, 0) != 0)
+        group = 0;
+
     pid = fork();
     if (pid < 0) {
         close(resultPipe[0]);
@@ -48,7 +55,8 @@ bool WorkerProcess::start(const QString &program)
     }
 
     if (pid == 0) {
-        // Child: connect the pipes, then replace this process with the worker.
+        // Child: join the worker group, connect the pipes, then exec the worker.
+        setpgid(0, group);                            // group 0 = new group, my PID
         dup2(commandPipe[0], STDIN_FILENO);           // commands arrive on stdin
         if (resultPipe[1] == B20_RESULT_FD)
             fcntl(B20_RESULT_FD, F_SETFD, 0);         // keep fd 3 open across exec
@@ -57,6 +65,10 @@ bool WorkerProcess::start(const QString &program)
         execl(path.constData(), path.constData(), (char *)NULL);
         _exit(127);                                   // reached only if exec failed
     }
+
+    // Parent: set the same group too (whichever runs first wins, same result).
+    setpgid(pid, group == 0 ? pid : group);
+    workerGroup = (group == 0) ? pid : group;
 
     // Parent: close the pipe ends that belong to the worker.
     close(commandPipe[0]);

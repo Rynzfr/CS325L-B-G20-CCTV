@@ -23,3 +23,7 @@ target_link_libraries(module2_lib PUBLIC Qt6::Widgets b20_common)
 # Test tool: writes simulated frames into the frames FIFO
 add_executable(b20_fake_camera tools/fake_camera.c)
 target_link_libraries(b20_fake_camera PRIVATE b20_common)
+
+# M6 experiment: SJF vs Priority scheduling of detection jobs
+add_executable(b20_motion_sched experiments/sched_experiment.c)
+target_link_libraries(b20_motion_sched PRIVATE m)

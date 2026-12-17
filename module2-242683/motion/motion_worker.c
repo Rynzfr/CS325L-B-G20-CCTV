@@ -18,6 +18,8 @@
  *
  * Signals (the handlers only set flags):
  *   SIGUSR1  command lines are waiting on stdin, e.g. "THRESHOLD 3.5"
+ *   SIGURG   emergency broadcast to the worker group (killpg): a line
+ *            "MODE EMERGENCY" or "MODE NORMAL" is waiting on stdin
  *   SIGINT   shut down cleanly
  * Only the reader thread receives these signals, so its blocking
  * open()/read() returns EINTR and it can check the stop flag at once.
@@ -38,9 +40,12 @@
 #define MAX_CAMERAS  8
 #define QUEUE_SIZE   16           /* the detection queue holds at most 16 frames */
 #define END_OF_INPUT 0xFFFFFFFFu  /* camera_id of the frame that means "stop" */
+#define READ_COMMANDS 0xFFFFFFFEu /* camera_id of the frame that means "read stdin" */
 #define PIXEL_CHANGE 25    /* a pixel "changed" if it moved by more than this */
 
-static float threshold = 2.0f;  /* motion if more than 2 % of pixels changed */
+static float threshold = 2.0f;         /* motion if more than this % of pixels changed */
+static float normal_threshold = 2.0f;  /* the threshold set by the GUI */
+static int emergency = 0;              /* emergency mode: threshold is halved */
 
 static uint8_t previous[MAX_CAMERAS][B20_FRAME_PIXELS];
 static int has_previous[MAX_CAMERAS];
@@ -71,7 +76,8 @@ static void on_sigint(int sig)
     atomic_store(&stop_requested, 1);
 }
 
-static void on_sigusr1(int sig)
+/* SIGUSR1 and SIGURG: a command line is waiting on stdin. */
+static void on_command_signal(int sig)
 {
     (void)sig;
     atomic_store(&commands_waiting, 1);
@@ -83,6 +89,7 @@ static void worker_signals(sigset_t *set)
     sigemptyset(set);
     sigaddset(set, SIGINT);
     sigaddset(set, B20_SIG_THRESHOLD);
+    sigaddset(set, B20_SIG_EMERGENCY);
 }
 
 static uint64_t now_ms(void)
@@ -91,6 +98,8 @@ static uint64_t now_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+static void check_commands(void);
 
 /* Read exactly 'size' bytes. Returns 1 on success, 0 on end of file. */
 static int read_full(int fd, void *buf, size_t size)
@@ -101,8 +110,10 @@ static int read_full(int fd, void *buf, size_t size)
         if (n == 0)
             return 0;
         if (n < 0) {
-            if (errno == EINTR && !stop_requested)
-                continue;               /* e.g. SIGUSR1 arrived: keep reading */
+            if (errno == EINTR && !stop_requested) {
+                check_commands();       /* SIGUSR1/SIGURG arrived: keep reading */
+                continue;
+            }
             return 0;                   /* error, or SIGINT: stop reading */
         }
         done += n;
@@ -143,6 +154,17 @@ static void queue_pop(struct b20_frame *frame)
     sem_post(&slots);
 }
 
+/* Reader side of SIGUSR1/SIGURG: ask the dispatcher to read the commands. */
+static void check_commands(void)
+{
+    if (atomic_exchange(&commands_waiting, 0)) {
+        struct b20_frame marker;
+        memset(&marker, 0, sizeof marker);
+        marker.camera_id = READ_COMMANDS;
+        queue_push(&marker);
+    }
+}
+
 /* Send one motion event to the archive worker, if it is running. */
 static void send_event(const struct b20_frame *frame, uint32_t event_id, float score)
 {
@@ -177,8 +199,17 @@ static void read_commands(void)
     float value;
     while (fgets(line, sizeof line, stdin) != NULL) {
         if (sscanf(line, "THRESHOLD %f", &value) == 1) {
-            threshold = value;
+            normal_threshold = value;
+            threshold = emergency ? normal_threshold / 2 : normal_threshold;
             dprintf(B20_RESULT_FD, "THRESHOLD now %.1f\n", threshold);
+        } else if (strncmp(line, "MODE EMERGENCY", 14) == 0) {
+            emergency = 1;                        /* extra feature: lower the threshold */
+            threshold = normal_threshold / 2;
+            dprintf(B20_RESULT_FD, "ACK EMERGENCY threshold %.1f\n", threshold);
+        } else if (strncmp(line, "MODE NORMAL", 11) == 0) {
+            emergency = 0;
+            threshold = normal_threshold;
+            dprintf(B20_RESULT_FD, "ACK NORMAL threshold %.1f\n", threshold);
         }
     }
     clearerr(stdin); /* no more lines for now */
@@ -228,9 +259,12 @@ static void *reader_thread(void *arg)
     pthread_sigmask(SIG_UNBLOCK, &set, NULL); /* this thread receives the signals */
 
     int fd;
-    do {
+    for (;;) {
         fd = open(B20_FRAMES_FIFO, O_RDONLY); /* blocks until a camera opens */
-    } while (fd < 0 && errno == EINTR && !stop_requested);
+        if (fd >= 0 || errno != EINTR || stop_requested)
+            break;
+        check_commands();                     /* a signal interrupted open() */
+    }
 
     if (fd < 0) {
         if (!stop_requested)
@@ -240,6 +274,7 @@ static void *reader_thread(void *arg)
         while (!stop_requested && read_full(fd, &frame, sizeof frame)) {
             queue_push(&frame);
             frames_read++;
+            check_commands();
         }
         close(fd);  /* end of file: the camera closed the FIFO */
     }
@@ -258,10 +293,12 @@ static void *dispatcher_thread(void *arg)
     struct b20_frame frame;
     for (;;) {
         queue_pop(&frame);
-        if (atomic_exchange(&commands_waiting, 0))  /* SIGUSR1 arrived */
-            read_commands();
         if (frame.camera_id == END_OF_INPUT)
             break;
+        if (frame.camera_id == READ_COMMANDS) {   /* marker from the reader */
+            read_commands();
+            continue;
+        }
         analyse(&frame);
         frames_analysed++;
     }
@@ -277,8 +314,9 @@ int main(void)
     sa.sa_flags = 0;                 /* no SA_RESTART: blocking calls return EINTR */
     sa.sa_handler = on_sigint;
     sigaction(SIGINT, &sa, NULL);
-    sa.sa_handler = on_sigusr1;
+    sa.sa_handler = on_command_signal;
     sigaction(B20_SIG_THRESHOLD, &sa, NULL);
+    sigaction(B20_SIG_EMERGENCY, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);        /* a closed events FIFO gives EPIPE, not death */
 
     fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK); /* read_commands() never waits */

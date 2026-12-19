@@ -17,3 +17,6 @@ target_include_directories(module1_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/archive_front
 )
 target_link_libraries(module1_lib PUBLIC Qt6::Widgets b20_common)
+
+# M6 experiment: FCFS vs Round Robin scheduling of frame jobs
+add_executable(b20_camera_sched experiments/sched_experiment.c)

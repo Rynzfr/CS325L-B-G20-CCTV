@@ -103,6 +103,7 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_setframeprio(void);
 extern uint64 sys_setmotionbudget(void);
 
 // An array mapping syscall numbers from syscall.h
@@ -131,6 +132,7 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+  [SYS_setframeprio] = sys_setframeprio,
   [SYS_setmotionbudget] = sys_setmotionbudget,
   // clang-format on
 };

@@ -127,3 +127,18 @@ sys_setmotionbudget(void)
   p->ticks_used = 0;
   return 0;
 }
+
+// setframeprio(level), Member 1: tag the calling process as a capture task.
+// level 0 = normal, 1..3 = tagged; scheduler() runs the highest level first.
+// The priority is bounded: other values return -1.
+uint64
+sys_setframeprio(void)
+{
+  int level;
+
+  argint(0, &level);
+  if (level < 0 || level > 3)
+    return -1;
+  myproc()->frameprio = level;
+  return 0;
+}

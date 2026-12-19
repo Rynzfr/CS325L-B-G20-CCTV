@@ -169,6 +169,7 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->budget = 0;
   p->ticks_used = 0;
+  p->frameprio = 0;
   p->state = UNUSED;
 }
 
@@ -290,6 +291,8 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+
+  np->frameprio = p->frameprio;   // setframeprio: a child keeps its parent's tag
 
   pid = np->pid;
 
@@ -443,10 +446,20 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    // setframeprio: find the highest priority among runnable processes.
+    int best = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->frameprio > best)
+        best = p->frameprio;
+      release(&p->lock);
+    }
+
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
+      // Run only processes with that priority in this round.
+      if (p->state == RUNNABLE && p->frameprio >= best) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.

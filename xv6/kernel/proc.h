@@ -105,4 +105,8 @@ struct proc {
   // setmotionbudget (syscall 24, Member 2): private to the process.
   int budget;                  // CPU tick budget, 0 = no limit
   int ticks_used;              // timer ticks counted since the budget was set
+
+  // setframeprio (syscall 23, Member 1): 0 = normal process,
+  // 1..3 = tagged capture task; the scheduler runs higher values first.
+  int frameprio;
 };

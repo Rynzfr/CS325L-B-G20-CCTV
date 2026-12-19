@@ -18,17 +18,23 @@
  *                         frames FIFO and sends previews to the GUI
  *   status thread         reads the archive's "clip saved" messages from
  *                         the status FIFO
- *   main thread           reports FPS and queue depth once a second
+ *   main thread           reports FPS and queue depth once a second, and
+ *                         handles the signals
  * The frame queue is bounded: semaphore 'slots' counts free places,
  * semaphore 'items' counts waiting frames, a mutex protects head/tail/count.
  *
- * Signals: SIGINT sets the stop flag (the handler only sets the flag).
+ * Signals (the handlers only set flags; only the main thread receives them):
+ *   SIGINT  stop
+ *   SIGURG  emergency broadcast to the worker group (killpg): a line
+ *           "MODE EMERGENCY" or "MODE NORMAL" is waiting on stdin.
+ *           Emergency mode doubles the frame rate (10 -> 20 per camera).
  *
  * Lines sent to the controller:
  *   READY <pid> with <n> cameras
  *   PREVIEW <camera> <6144 hex digits>   the newest frame, twice a second
  *   STAT <fps per camera> <queue depth> <frames sent>   once a second
  *   STATUS <event id> <saved|failed> <bytes used>      from the archive
+ *   ACK EMERGENCY fps 20 / ACK NORMAL fps 10           mode applied
  *   STOPPED ...
  */
 #include <errno.h>
@@ -51,12 +57,13 @@
 #define END_OF_INPUT 0xFFFFFFFFu  /* camera_id of the frame that means "stop" */
 
 static int cameras = 3;
-static int fps = 10;                  /* frames per second per camera */
+static atomic_int fps = 10;           /* frames per second per camera */
 static int frames_fd = -1;            /* write end of the frames FIFO (dispatcher only) */
 
 static atomic_long frames_captured = 0;
 static atomic_long frames_sent = 0;
 static atomic_int stop_requested = 0;
+static atomic_int commands_waiting = 0;
 
 /* ---- Bounded frame queue shared by the capture and dispatcher threads ---- */
 static struct b20_frame queue[QUEUE_SIZE];
@@ -82,6 +89,28 @@ static void on_sigint(int sig)
 {
     (void)sig;
     atomic_store(&stop_requested, 1);
+}
+
+static void on_sigurg(int sig)
+{
+    (void)sig;
+    atomic_store(&commands_waiting, 1);
+}
+
+/* Read every command line waiting on stdin (stdin is non-blocking). */
+static void read_commands(void)
+{
+    char line[B20_LINE_MAX];
+    while (fgets(line, sizeof line, stdin) != NULL) {
+        if (strncmp(line, "MODE EMERGENCY", 14) == 0) {
+            atomic_store(&fps, 20);             /* extra feature: sample faster */
+            report("ACK EMERGENCY fps 20\n");
+        } else if (strncmp(line, "MODE NORMAL", 11) == 0) {
+            atomic_store(&fps, 10);
+            report("ACK NORMAL fps 10\n");
+        }
+    }
+    clearerr(stdin); /* no more lines for now */
 }
 
 static uint64_t now_ms(void)
@@ -271,7 +300,19 @@ int main(int argc, char *argv[])
     sa.sa_flags = SA_RESTART;
     sa.sa_handler = on_sigint;
     sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_sigurg;
+    sigaction(B20_SIG_EMERGENCY, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);  /* a closed frames FIFO gives EPIPE, not death */
+
+    fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK); /* read_commands() never waits */
+
+    /* Block SIGINT and SIGURG while the threads are created: they inherit
+       this, so only the main thread (unblocked below) receives them. */
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, B20_SIG_EMERGENCY);
+    pthread_sigmask(SIG_BLOCK, &signals, NULL);
 
     report("READY %d with %d cameras\n", getpid(), cameras);
 
@@ -303,14 +344,25 @@ int main(int argc, char *argv[])
     if (pthread_create(&status, NULL, status_thread, NULL) == 0)
         pthread_detach(status);
 
-    /* Main thread: once a second, report FPS per camera and queue depth. */
+    pthread_sigmask(SIG_UNBLOCK, &signals, NULL);  /* main thread gets the signals */
+
+    /* Main thread: handle commands at once, report FPS and queue depth
+       once a second. */
     long last_captured = 0;
+    uint64_t last_stat = now_ms();
     while (!stop_requested) {
-        sleep(1);                        /* returns early on SIGINT */
-        long captured = atomic_load(&frames_captured);
-        report("STAT %ld %d %ld\n", (captured - last_captured) / cameras,
-               queue_depth(), atomic_load(&frames_sent));
-        last_captured = captured;
+        sleep(1);                        /* a signal wakes it up early */
+        if (atomic_exchange(&commands_waiting, 0))
+            read_commands();             /* SIGURG: apply the new mode */
+
+        uint64_t now = now_ms();
+        if (now - last_stat >= 1000) {
+            long captured = atomic_load(&frames_captured);
+            report("STAT %ld %d %ld\n", (captured - last_captured) / cameras,
+                   queue_depth(), atomic_load(&frames_sent));
+            last_captured = captured;
+            last_stat = now;
+        }
     }
 
     pthread_join(capture, NULL);

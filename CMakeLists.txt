@@ -19,3 +19,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/module2-242683/CMakeLists.txt)
   add_subdirectory(module2-242683)
 endif()
 add_subdirectory(app)
+
+# Extra feature experiment: time until all workers acknowledge an emergency
+add_executable(b20_ack_experiment extra-feature/ack_experiment.c)

@@ -11,14 +11,30 @@
  * stays still for 2 seconds. Each frame is written as one struct b20_frame
  * into the frames FIFO, where the motion worker reads it.
  *
+ * Threads:
+ *   capture reader thread (1 MiB stack) makes the camera frames and puts
+ *                         them into the frame queue
+ *   dispatcher thread     takes frames from the queue, sends them to the
+ *                         frames FIFO and sends previews to the GUI
+ *   main thread           reports FPS and queue depth once a second
+ * The frame queue is bounded: semaphore 'slots' counts free places,
+ * semaphore 'items' counts waiting frames, a mutex protects head/tail/count.
+ *
+ * Signals: SIGINT sets the stop flag (the handler only sets the flag).
+ *
  * Lines sent to the controller:
  *   READY <pid> with <n> cameras
  *   PREVIEW <camera> <6144 hex digits>   the newest frame, twice a second
  *   STAT <fps per camera> <queue depth> <frames sent>   once a second
+ *   STOPPED ...
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,17 +43,88 @@
 #include <unistd.h>
 #include "common.h"
 
-#define MAX_CAMERAS 8
+#define MAX_CAMERAS  8
+#define QUEUE_SIZE   16           /* the frame queue holds at most 16 frames */
+#define END_OF_INPUT 0xFFFFFFFFu  /* camera_id of the frame that means "stop" */
 
+static int cameras = 3;
 static int fps = 10;                  /* frames per second per camera */
-static int frames_fd = -1;            /* write end of the frames FIFO, -1 = not open */
-static long frames_sent = 0;
+static int frames_fd = -1;            /* write end of the frames FIFO (dispatcher only) */
+
+static atomic_long frames_captured = 0;
+static atomic_long frames_sent = 0;
+static atomic_int stop_requested = 0;
+
+/* ---- Bounded frame queue shared by the capture and dispatcher threads ---- */
+static struct b20_frame queue[QUEUE_SIZE];
+static int head = 0, tail = 0, count = 0;
+static sem_t slots;   /* free places in the queue */
+static sem_t items;   /* frames waiting in the queue */
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Several threads write lines to fd 3; this lock keeps each line whole. */
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void report(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    pthread_mutex_lock(&report_lock);
+    vdprintf(B20_RESULT_FD, format, args);
+    pthread_mutex_unlock(&report_lock);
+    va_end(args);
+}
+
+static void on_sigint(int sig)
+{
+    (void)sig;
+    atomic_store(&stop_requested, 1);
+}
 
 static uint64_t now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* sem_wait() that tries again when a signal interrupts it (EINTR). */
+static void wait_sem(sem_t *sem)
+{
+    while (sem_wait(sem) != 0 && errno == EINTR)
+        ;
+}
+
+/* Producer side: wait for a free place, then add the frame. */
+static void queue_push(const struct b20_frame *frame)
+{
+    wait_sem(&slots);
+    pthread_mutex_lock(&queue_lock);
+    queue[tail] = *frame;
+    tail = (tail + 1) % QUEUE_SIZE;
+    count++;
+    pthread_mutex_unlock(&queue_lock);
+    sem_post(&items);
+}
+
+/* Consumer side: wait for a frame, then take it out. */
+static void queue_pop(struct b20_frame *frame)
+{
+    wait_sem(&items);
+    pthread_mutex_lock(&queue_lock);
+    *frame = queue[head];
+    head = (head + 1) % QUEUE_SIZE;
+    count--;
+    pthread_mutex_unlock(&queue_lock);
+    sem_post(&slots);
+}
+
+static int queue_depth(void)
+{
+    pthread_mutex_lock(&queue_lock);
+    int depth = count;
+    pthread_mutex_unlock(&queue_lock);
+    return depth;
 }
 
 /* Draw frame number n of one camera.
@@ -80,7 +167,7 @@ static void send_frame(const struct b20_frame *frame)
         frames_fd = -1;
         return;
     }
-    frames_sent++;
+    atomic_fetch_add(&frames_sent, 1);
 }
 
 /* PREVIEW <camera> <pixels as hex>: the GUI draws it. */
@@ -89,51 +176,109 @@ static void send_preview(const struct b20_frame *frame)
     static char hex[2 * B20_FRAME_PIXELS + 1];
     for (int i = 0; i < B20_FRAME_PIXELS; i++)
         sprintf(hex + 2 * i, "%02x", frame->pixels[i]);
-    dprintf(B20_RESULT_FD, "PREVIEW %u %s\n", frame->camera_id, hex);
+    report("PREVIEW %u %s\n", frame->camera_id, hex);
+}
+
+/* Capture reader thread: cameras -> queue. Runs on a 1 MiB stack. */
+static void *capture_thread(void *arg)
+{
+    (void)arg;
+    struct b20_frame frame;
+    uint32_t n = 0;                      /* frame number */
+    while (!stop_requested) {
+        for (int cam = 0; cam < cameras; cam++) {
+            make_frame(&frame, cam, n);
+            queue_push(&frame);          /* waits here when the queue is full */
+            atomic_fetch_add(&frames_captured, 1);
+        }
+        n++;
+        usleep(1000000 / fps);
+    }
+
+    memset(&frame, 0, sizeof frame);
+    frame.camera_id = END_OF_INPUT;      /* tells the dispatcher to stop */
+    queue_push(&frame);
+    return NULL;
+}
+
+/* Dispatcher thread: queue -> frames FIFO, and previews to the GUI. */
+static void *dispatcher_thread(void *arg)
+{
+    (void)arg;
+    struct b20_frame frame;
+    uint64_t last_preview[MAX_CAMERAS] = {0};
+    for (;;) {
+        queue_pop(&frame);
+        if (frame.camera_id == END_OF_INPUT)
+            break;
+        send_frame(&frame);
+
+        uint64_t now = now_ms();
+        if (now - last_preview[frame.camera_id] >= 500) {   /* twice a second */
+            send_preview(&frame);
+            last_preview[frame.camera_id] = now;
+        }
+    }
+    return NULL;
 }
 
 int main(int argc, char *argv[])
 {
-    int cameras = argc > 1 ? atoi(argv[1]) : 3;
+    cameras = argc > 1 ? atoi(argv[1]) : 3;
     if (cameras < 1)
         cameras = 1;
     if (cameras > MAX_CAMERAS)
         cameras = MAX_CAMERAS;
 
+    /* SIGINT: the handler only sets the stop flag. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);  /* a closed frames FIFO gives EPIPE, not death */
-    dprintf(B20_RESULT_FD, "READY %d with %d cameras\n", getpid(), cameras);
+
+    report("READY %d with %d cameras\n", getpid(), cameras);
 
     if (mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) {
-        dprintf(B20_RESULT_FD, "ERR mkfifo %s\n", strerror(errno));
+        report("ERR mkfifo %s\n", strerror(errno));
         return 1;
     }
 
-    struct b20_frame frame;
-    uint32_t n = 0;                      /* frame number */
-    uint64_t last_stat = now_ms(), last_preview = now_ms();
-    int frames_this_second = 0;
+    sem_init(&slots, 0, QUEUE_SIZE);  /* all places free at the start */
+    sem_init(&items, 0, 0);           /* no frames waiting at the start */
 
-    for (;;) {
-        uint64_t now = now_ms();
-        int preview_now = now - last_preview >= 500;
+    /* The capture reader thread gets a 1 MiB stack, set through attributes. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, B20_READER_STACK);
 
-        for (int cam = 0; cam < cameras; cam++) {
-            make_frame(&frame, cam, n);
-            send_frame(&frame);
-            if (preview_now)
-                send_preview(&frame);
-        }
-        frames_this_second++;
-        n++;
-        if (preview_now)
-            last_preview = now;
-
-        if (now - last_stat >= 1000) {
-            dprintf(B20_RESULT_FD, "STAT %d %d %ld\n", frames_this_second, 0, frames_sent);
-            frames_this_second = 0;
-            last_stat = now;
-        }
-        usleep(1000000 / fps);
+    pthread_t capture, dispatcher;
+    if (pthread_create(&capture, &attr, capture_thread, NULL) != 0 ||
+        pthread_create(&dispatcher, NULL, dispatcher_thread, NULL) != 0) {
+        report("ERR pthread_create\n");
+        return 1;
     }
+    pthread_attr_destroy(&attr);
+
+    /* Main thread: once a second, report FPS per camera and queue depth. */
+    long last_captured = 0;
+    while (!stop_requested) {
+        sleep(1);                        /* returns early on SIGINT */
+        long captured = atomic_load(&frames_captured);
+        report("STAT %ld %d %ld\n", (captured - last_captured) / cameras,
+               queue_depth(), atomic_load(&frames_sent));
+        last_captured = captured;
+    }
+
+    pthread_join(capture, NULL);
+    pthread_join(dispatcher, NULL);
+    if (frames_fd >= 0)
+        close(frames_fd);
+    sem_destroy(&slots);
+    sem_destroy(&items);
+    report("STOPPED by SIGINT, %ld frames captured, %ld sent\n",
+           atomic_load(&frames_captured), atomic_load(&frames_sent));
     return 0;
 }

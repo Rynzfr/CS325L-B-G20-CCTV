@@ -19,6 +19,7 @@ public:
 
     bool start(const QString &program, int cameras);
     QString stop();
+    bool sendCommand(const QString &line, int sig);
     bool isRunning() const { return pid > 0; }
     pid_t workerPid() const { return pid; }
 

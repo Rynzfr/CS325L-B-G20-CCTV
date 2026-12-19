@@ -66,6 +66,8 @@ CameraTab::CameraTab(QWidget *parent)
             showStatus(line);
         else
             log("Worker: " + line);
+        if (line.startsWith("ACK"))
+            emit acknowledged("capture worker", line);
     });
 
     connect(controller, &CameraController::workerExited, this, [this](const QString &reason) {
@@ -76,6 +78,12 @@ CameraTab::CameraTab(QWidget *parent)
 CameraTab::~CameraTab()
 {
     controller->stop(); // never leave a running or zombie worker behind
+}
+
+int CameraTab::setEmergency(bool on)
+{
+    // 0: no signal here; the dashboard sends one killpg to the whole group.
+    return controller->sendCommand(on ? "MODE EMERGENCY" : "MODE NORMAL", 0) ? 1 : 0;
 }
 
 // One picture per camera, 4 per row.

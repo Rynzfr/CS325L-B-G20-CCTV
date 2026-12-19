@@ -18,6 +18,13 @@ public:
     explicit CameraTab(QWidget *parent = nullptr);
     ~CameraTab();
 
+    // Extra feature: send "MODE EMERGENCY" or "MODE NORMAL" to the capture
+    // worker. Returns how many workers got the command (0 or 1).
+    int setEmergency(bool on);
+
+signals:
+    void acknowledged(const QString &worker, const QString &line);
+
 private:
     void log(const QString &text);
     void makePreviews(int count);

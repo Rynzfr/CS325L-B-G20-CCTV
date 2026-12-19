@@ -1,5 +1,6 @@
 #include "CameraController.h"
 #include "common.h"
+#include "WorkerGroup.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -60,6 +61,13 @@ bool CameraController::start(const QString &program, int cameras)
     QByteArray path = program.toLocal8Bit();
     QByteArray count = QByteArray::number(cameras);
 
+    // Extra feature: the capture worker is started first, so it normally
+    // creates the dedicated worker group (group 0 = new group with its own
+    // PID). If a group already exists, it joins it.
+    pid_t group = workerGroup;
+    if (group > 0 && kill(-group, 0) != 0)
+        group = 0;                                    // that group has ended
+
     pid = fork();
     if (pid < 0) {
         close(resultPipe[0]);
@@ -71,7 +79,8 @@ bool CameraController::start(const QString &program, int cameras)
     }
 
     if (pid == 0) {
-        // Child: connect the pipes, then replace this process with the worker.
+        // Child: join or create the worker group, connect the pipes, then exec.
+        setpgid(0, group);
         dup2(commandPipe[0], STDIN_FILENO);           // commands arrive on stdin
         if (resultPipe[1] == B20_RESULT_FD)
             fcntl(B20_RESULT_FD, F_SETFD, 0);         // keep fd 3 open across exec
@@ -80,6 +89,10 @@ bool CameraController::start(const QString &program, int cameras)
         execl(path.constData(), path.constData(), count.constData(), (char *)NULL);
         _exit(127);                                   // reached only if exec failed
     }
+
+    // Parent: set the same group too (whichever runs first wins, same result).
+    setpgid(pid, group == 0 ? pid : group);
+    workerGroup = (group == 0) ? pid : group;
 
     // Parent: close the pipe ends that belong to the worker.
     close(commandPipe[0]);
@@ -90,6 +103,19 @@ bool CameraController::start(const QString &program, int cameras)
     // Qt calls readResults() whenever the worker has written something.
     notifier = new QSocketNotifier(resultFd, QSocketNotifier::Read, this);
     connect(notifier, &QSocketNotifier::activated, this, &CameraController::readResults);
+    return true;
+}
+
+// Write one command line on the worker's stdin, then send a signal (0 = none).
+bool CameraController::sendCommand(const QString &line, int sig)
+{
+    if (pid <= 0)
+        return false;
+    QByteArray data = (line + "\n").toLocal8Bit();
+    if (write(commandFd, data.constData(), data.size()) != data.size())
+        return false;
+    if (sig != 0)
+        kill(pid, sig);
     return true;
 }
 

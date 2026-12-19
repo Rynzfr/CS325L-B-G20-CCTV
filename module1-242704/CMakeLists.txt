@@ -8,7 +8,12 @@ add_library(module1_lib STATIC
   camera/CameraController.h
   camera/CameraTab.cpp
   camera/CameraTab.h
+  archive_front/ArchiveTab.cpp
+  archive_front/ArchiveTab.h
 )
 set_target_properties(module1_lib PROPERTIES AUTOMOC ON)
-target_include_directories(module1_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/camera)
+target_include_directories(module1_lib PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/camera
+  ${CMAKE_CURRENT_SOURCE_DIR}/archive_front
+)
 target_link_libraries(module1_lib PUBLIC Qt6::Widgets b20_common)

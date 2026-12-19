@@ -23,6 +23,7 @@ private:
     void makePreviews(int count);
     void showPreview(const QString &line);
     void showStat(const QString &line);
+    void showStatus(const QString &line);
 
     CameraController *controller;
     QSpinBox *cameraCount;
@@ -32,6 +33,7 @@ private:
     QGridLayout *previewGrid;     // one picture per camera
     QList<QLabel *> previews;
     QLabel *statLabel;            // FPS, queue depth, frames sent
+    QLabel *statusLabel;          // last status message from the archive
 };
 
 #endif // CAMERATAB_H

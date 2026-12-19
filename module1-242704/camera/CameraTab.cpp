@@ -22,6 +22,7 @@ CameraTab::CameraTab(QWidget *parent)
     logView = new QPlainTextEdit;
     logView->setReadOnly(true);
     statLabel = new QLabel("FPS per camera: -     Queue depth: -     Frames sent to motion: -");
+    statusLabel = new QLabel("Archive status: no clip saved yet");
     previewGrid = new QGridLayout;
 
     QHBoxLayout *buttons = new QHBoxLayout;
@@ -34,6 +35,7 @@ CameraTab::CameraTab(QWidget *parent)
     QVBoxLayout *layout = new QVBoxLayout(this);
     layout->addLayout(buttons);
     layout->addWidget(statLabel);
+    layout->addWidget(statusLabel);
     layout->addLayout(previewGrid);
     layout->addStretch();
     layout->addWidget(new QLabel("Worker messages:"));
@@ -60,6 +62,8 @@ CameraTab::CameraTab(QWidget *parent)
             showPreview(line);
         else if (line.startsWith("STAT "))
             showStat(line);
+        else if (line.startsWith("STATUS "))
+            showStatus(line);
         else
             log("Worker: " + line);
     });
@@ -113,6 +117,19 @@ void CameraTab::showStat(const QString &line)
         return;
     statLabel->setText(QString("FPS per camera: %1     Queue depth: %2     Frames sent to motion: %3")
                            .arg(parts[1], parts[2], parts[3]));
+}
+
+// "STATUS <event> <saved|failed> <bytes used>" from the archive worker.
+void CameraTab::showStatus(const QString &line)
+{
+    QStringList parts = line.split(' ');
+    if (parts.size() != 4)
+        return;
+    statusLabel->setText(QString("Archive status: clip of event %1 %2, storage used %3 KB")
+                             .arg(parts[1], parts[2])
+                             .arg(parts[3].toLongLong() / 1024));
+    if (parts[2] != "saved")
+        log("Archive could not save the clip of event " + parts[1]);
 }
 
 void CameraTab::log(const QString &text)

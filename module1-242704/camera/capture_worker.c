@@ -16,6 +16,8 @@
  *                         them into the frame queue
  *   dispatcher thread     takes frames from the queue, sends them to the
  *                         frames FIFO and sends previews to the GUI
+ *   status thread         reads the archive's "clip saved" messages from
+ *                         the status FIFO
  *   main thread           reports FPS and queue depth once a second
  * The frame queue is bounded: semaphore 'slots' counts free places,
  * semaphore 'items' counts waiting frames, a mutex protects head/tail/count.
@@ -26,6 +28,7 @@
  *   READY <pid> with <n> cameras
  *   PREVIEW <camera> <6144 hex digits>   the newest frame, twice a second
  *   STAT <fps per camera> <queue depth> <frames sent>   once a second
+ *   STATUS <event id> <saved|failed> <bytes used>      from the archive
  *   STOPPED ...
  */
 #include <errno.h>
@@ -179,6 +182,37 @@ static void send_preview(const struct b20_frame *frame)
     report("PREVIEW %u %s\n", frame->camera_id, hex);
 }
 
+/* Read exactly 'size' bytes. Returns 1 on success, 0 on end of file. */
+static int read_full(int fd, void *buf, size_t size)
+{
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = read(fd, (char *)buf + done, size - done);
+        if (n <= 0)
+            return 0;
+        done += n;
+    }
+    return 1;
+}
+
+/* Status thread: status FIFO -> STATUS lines for the GUI.
+   Serves one archive worker after another. */
+static void *status_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        int fd = open(B20_STATUS_FIFO, O_RDONLY); /* waits until the archive writes */
+        if (fd < 0)
+            return NULL;
+        struct b20_status msg;
+        while (read_full(fd, &msg, sizeof msg))
+            report("STATUS %u %s %llu\n", msg.event_id,
+                   msg.status == B20_STATUS_SAVED ? "saved" : "failed",
+                   (unsigned long long)msg.used_bytes);
+        close(fd);                                /* archive closed it: wait again */
+    }
+}
+
 /* Capture reader thread: cameras -> queue. Runs on a 1 MiB stack. */
 static void *capture_thread(void *arg)
 {
@@ -241,7 +275,8 @@ int main(int argc, char *argv[])
 
     report("READY %d with %d cameras\n", getpid(), cameras);
 
-    if (mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) {
+    if ((mkfifo(B20_FRAMES_FIFO, 0666) < 0 && errno != EEXIST) ||
+        (mkfifo(B20_STATUS_FIFO, 0666) < 0 && errno != EEXIST)) {
         report("ERR mkfifo %s\n", strerror(errno));
         return 1;
     }
@@ -261,6 +296,12 @@ int main(int argc, char *argv[])
         return 1;
     }
     pthread_attr_destroy(&attr);
+
+    /* The status thread may wait for the archive forever, so it is detached:
+       nobody joins it, and it ends when the process exits. */
+    pthread_t status;
+    if (pthread_create(&status, NULL, status_thread, NULL) == 0)
+        pthread_detach(status);
 
     /* Main thread: once a second, report FPS per camera and queue depth. */
     long last_captured = 0;

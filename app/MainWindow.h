@@ -7,6 +7,7 @@
 #include <QPushButton>
 #include <QTabWidget>
 
+class CameraTab;
 class MotionTab;
 
 class MainWindow : public QMainWindow
@@ -21,6 +22,7 @@ private:
     void onAcknowledged(const QString &worker, const QString &line);
 
     QTabWidget *tabs;
+    CameraTab *cameraTab = nullptr;
     MotionTab *motionTab = nullptr;
 
     // Extra feature: emergency mode

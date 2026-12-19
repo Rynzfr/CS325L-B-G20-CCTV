@@ -6,6 +6,9 @@
 #include <QVBoxLayout>
 #include <signal.h>
 
+#ifdef HAVE_MODULE1
+#include "CameraTab.h"
+#endif
 #ifdef HAVE_MODULE2
 #include "MotionTab.h"
 #endif
@@ -36,7 +39,12 @@ MainWindow::MainWindow(QWidget *parent)
 
     // ---- Tabs ----
     tabs = new QTabWidget;
+#ifdef HAVE_MODULE1
+    cameraTab = new CameraTab;
+    tabs->addTab(cameraTab, "Camera");
+#else
     tabs->addTab(placeholder("Camera Feeds module (Member 1) is not built yet."), "Camera");
+#endif
 #ifdef HAVE_MODULE2
     motionTab = new MotionTab;
     tabs->addTab(motionTab, "Motion");

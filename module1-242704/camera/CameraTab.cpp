@@ -2,9 +2,12 @@
 
 #include <QCoreApplication>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLabel>
+#include <QPixmap>
 #include <QTime>
 #include <QVBoxLayout>
+#include "common.h"
 
 CameraTab::CameraTab(QWidget *parent)
     : QWidget(parent)
@@ -18,6 +21,8 @@ CameraTab::CameraTab(QWidget *parent)
     stopButton = new QPushButton("Stop capture worker");
     logView = new QPlainTextEdit;
     logView->setReadOnly(true);
+    statLabel = new QLabel("FPS per camera: -     Queue depth: -     Frames sent to motion: -");
+    previewGrid = new QGridLayout;
 
     QHBoxLayout *buttons = new QHBoxLayout;
     buttons->addWidget(new QLabel("Cameras:"));
@@ -28,13 +33,19 @@ CameraTab::CameraTab(QWidget *parent)
 
     QVBoxLayout *layout = new QVBoxLayout(this);
     layout->addLayout(buttons);
+    layout->addWidget(statLabel);
+    layout->addLayout(previewGrid);
+    layout->addStretch();
+    layout->addWidget(new QLabel("Worker messages:"));
     layout->addWidget(logView);
 
     connect(startButton, &QPushButton::clicked, this, [this]() {
         // The worker program is built next to the dashboard, in build/bin/
         QString program = QCoreApplication::applicationDirPath() + "/b20_capture_worker";
-        if (controller->start(program, cameraCount->value()))
+        if (controller->start(program, cameraCount->value())) {
+            makePreviews(cameraCount->value());
             log(QString("Started capture worker, PID %1").arg(controller->workerPid()));
+        }
         else
             log("Capture worker is already running or could not start");
     });
@@ -45,7 +56,12 @@ CameraTab::CameraTab(QWidget *parent)
     });
 
     connect(controller, &CameraController::lineReceived, this, [this](const QString &line) {
-        log("Worker: " + line);
+        if (line.startsWith("PREVIEW "))
+            showPreview(line);
+        else if (line.startsWith("STAT "))
+            showStat(line);
+        else
+            log("Worker: " + line);
     });
 
     connect(controller, &CameraController::workerExited, this, [this](const QString &reason) {
@@ -56,6 +72,47 @@ CameraTab::CameraTab(QWidget *parent)
 CameraTab::~CameraTab()
 {
     controller->stop(); // never leave a running or zombie worker behind
+}
+
+// One picture per camera, 4 per row.
+void CameraTab::makePreviews(int count)
+{
+    for (QLabel *label : previews)
+        delete label;
+    previews.clear();
+    for (int i = 0; i < count; i++) {
+        QLabel *label = new QLabel(QString("Camera %1").arg(i));
+        label->setFixedSize(192, 144);
+        label->setAlignment(Qt::AlignCenter);
+        label->setStyleSheet("background: black; color: white;");
+        previewGrid->addWidget(label, i / 4, i % 4);
+        previews.append(label);
+    }
+}
+
+// "PREVIEW <camera> <hex pixels>" -> draw the 64 x 48 frame, 3 times bigger.
+void CameraTab::showPreview(const QString &line)
+{
+    QStringList parts = line.split(' ');
+    if (parts.size() != 3)
+        return;
+    int cam = parts[1].toInt();
+    QByteArray pixels = QByteArray::fromHex(parts[2].toLatin1());
+    if (cam < 0 || cam >= previews.size() || pixels.size() != B20_FRAME_PIXELS)
+        return;
+    QImage image((const uchar *)pixels.constData(), B20_FRAME_W, B20_FRAME_H,
+                 B20_FRAME_W, QImage::Format_Grayscale8);
+    previews[cam]->setPixmap(QPixmap::fromImage(image.scaled(192, 144)));
+}
+
+// "STAT <fps> <queue depth> <frames sent>"
+void CameraTab::showStat(const QString &line)
+{
+    QStringList parts = line.split(' ');
+    if (parts.size() != 4)
+        return;
+    statLabel->setText(QString("FPS per camera: %1     Queue depth: %2     Frames sent to motion: %3")
+                           .arg(parts[1], parts[2], parts[3]));
 }
 
 void CameraTab::log(const QString &text)

@@ -1,6 +1,8 @@
 #ifndef CAMERATAB_H
 #define CAMERATAB_H
 
+#include <QGridLayout>
+#include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
@@ -18,12 +20,18 @@ public:
 
 private:
     void log(const QString &text);
+    void makePreviews(int count);
+    void showPreview(const QString &line);
+    void showStat(const QString &line);
 
     CameraController *controller;
     QSpinBox *cameraCount;
     QPushButton *startButton;
     QPushButton *stopButton;
     QPlainTextEdit *logView;
+    QGridLayout *previewGrid;     // one picture per camera
+    QList<QLabel *> previews;
+    QLabel *statLabel;            // FPS, queue depth, frames sent
 };
 
 #endif // CAMERATAB_H

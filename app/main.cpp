@@ -5,7 +5,8 @@
 #include "MainWindow.h"
 #include "common.h"
 
-// Set by Ctrl+C (SIGINT). The handler only sets this flag.
+// Set by Ctrl+C (SIGINT), by closing the terminal (SIGHUP) or by kill
+// (SIGTERM). The handler only sets this flag.
 static volatile sig_atomic_t quit_requested = 0;
 
 static void on_sigint(int)
@@ -23,6 +24,8 @@ int main(int argc, char *argv[])
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);   // the workers are in their own process
+    sigaction(SIGTERM, &sa, nullptr);  // group, so the dashboard must stop them
 
     QApplication app(argc, argv);
     int result;
@@ -30,7 +33,7 @@ int main(int argc, char *argv[])
         MainWindow window;
         window.show();
 
-        // Every 100 ms, check the flag; on Ctrl+C leave the event loop.
+        // Every 100 ms, check the flag; if it is set, leave the event loop.
         QTimer timer;
         QObject::connect(&timer, &QTimer::timeout, [&app]() {
             if (quit_requested)

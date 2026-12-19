@@ -7,6 +7,7 @@
 #include <signal.h>
 
 #ifdef HAVE_MODULE1
+#include "ArchiveTab.h"
 #include "CameraTab.h"
 #endif
 #ifdef HAVE_MODULE2
@@ -52,7 +53,11 @@ MainWindow::MainWindow(QWidget *parent)
 #else
     tabs->addTab(placeholder("Motion Detector module (Member 2) is not built yet."), "Motion");
 #endif
+#ifdef HAVE_MODULE1
+    tabs->addTab(new ArchiveTab, "Archive");
+#else
     tabs->addTab(placeholder("Archive panel (Member 1) is not built yet."), "Archive");
+#endif
 
     QWidget *central = new QWidget;
     QVBoxLayout *layout = new QVBoxLayout(central);

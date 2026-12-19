@@ -43,6 +43,7 @@ MainWindow::MainWindow(QWidget *parent)
 #ifdef HAVE_MODULE1
     cameraTab = new CameraTab;
     tabs->addTab(cameraTab, "Camera");
+    connect(cameraTab, &CameraTab::acknowledged, this, &MainWindow::onAcknowledged);
 #else
     tabs->addTab(placeholder("Camera Feeds module (Member 1) is not built yet."), "Camera");
 #endif
@@ -73,6 +74,9 @@ void MainWindow::setEmergency(bool on)
     emergencyButton->setText(on ? "Emergency mode: ON" : "Emergency mode: OFF");
 
     int sent = 0;
+#ifdef HAVE_MODULE1
+    sent += cameraTab->setEmergency(on);
+#endif
 #ifdef HAVE_MODULE2
     sent += motionTab->setEmergency(on);
 #endif
